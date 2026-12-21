@@ -19,6 +19,8 @@ export default async ({ req, res, error, log }) => {
 
     const endpoint = process.env.APPWRITE_FUNCTION_API_ENDPOINT;
     const project = process.env.APPWRITE_FUNCTION_PROJECT_ID;
+    log("APPWRITE endpoint: " + endpoint);
+log("Project ID exists: " + Boolean(project));
 
     // Проверяем личность пользователя через его JWT
     const userClient = new Client()

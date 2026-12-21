@@ -8,8 +8,7 @@ import {
   Permission,
   Role
 } from "node-appwrite";
-
-export default async ({ req, res, error }) => {
+export default async ({ req, res, error, log }) => {
   try {
     const jwt = req.headers["x-appwrite-user-jwt"];
    const apiKey = req.headers["x-appwrite-key"];

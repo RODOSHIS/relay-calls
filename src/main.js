@@ -12,7 +12,7 @@ import {
 export default async ({ req, res, error }) => {
   try {
     const jwt = req.headers["x-appwrite-user-jwt"];
-    const apiKey = req.headers["x-appwrite-key"];
+    const apiKey = process.env.APPWRITE_FUNCTION_API_KEY;
 
     if (!jwt || !apiKey) {
       return res.json({ error: "Authentication required" }, 401);

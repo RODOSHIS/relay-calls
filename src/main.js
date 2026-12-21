@@ -1,58 +1,72 @@
 
+i
 import {
   Client,
+  Account,
   TablesDB,
   ID,
+  Query,
   Permission,
   Role
 } from "node-appwrite";
 
-export default async ({ req, res, log, error }) => {
+export default async ({ req, res, error }) => {
   try {
     const jwt = req.headers["x-appwrite-user-jwt"];
-    const userId = req.headers["x-appwrite-user-id"];
+    const apiKey = req.headers["x-appwrite-key"];
 
-    if (!jwt || !userId) {
+    if (!jwt || !apiKey) {
       return res.json({ error: "Authentication required" }, 401);
     }
 
-    const client = new Client()
-      .setEndpoint(process.env.APPWRITE_FUNCTION_API_ENDPOINT)
-      .setProject(process.env.APPWRITE_FUNCTION_PROJECT_ID)
+    const endpoint = process.env.APPWRITE_FUNCTION_API_ENDPOINT;
+    const project = process.env.APPWRITE_FUNCTION_PROJECT_ID;
+
+    // Проверяем личность пользователя через его JWT
+    const userClient = new Client()
+      .setEndpoint(endpoint)
+      .setProject(project)
       .setJWT(jwt);
 
-    const db = new TablesDB(client);
+    const account = new Account(userClient);
+    const user = await account.get();
+    const userId = user.$id;
 
-    const DATABASE_ID = process.env.RELAY_DATABASE_ID;
-    const TABLE_ID = process.env.RELAY_CALLS_TABLE_ID;
+    // Серверный доступ к таблице через временный ключ функции
+    const serverClient = new Client()
+      .setEndpoint(endpoint)
+      .setProject(project)
+      .setKey(apiKey);
 
+    const db = new TablesDB(serverClient);
+    const databaseId = process.env.RELAY_DATABASE_ID;
+    const tableId = process.env.RELAY_CALLS_TABLE_ID;
     const body = req.bodyJson || {};
     const { action, callId } = body;
 
-    // Создание звонка
     if (action === "create") {
-      const { calleeId, mode, offer } = body;
+      const { calleeId, mode, offer = "" } = body;
 
       if (!calleeId || calleeId === userId) {
         return res.json({ error: "Invalid recipient" }, 400);
       }
 
       if (!["audio", "video"].includes(mode)) {
-        return res.json({ error: "Invalid call mode" }, 400);
+        return res.json({ error: "Invalid mode" }, 400);
       }
 
       const now = Date.now();
 
-      const call = await db.createRow({
-        databaseId: DATABASE_ID,
-        tableId: TABLE_ID,
+      const row = await db.createRow({
+        databaseId,
+        tableId,
         rowId: ID.unique(),
         data: {
           callerId: userId,
           calleeId,
           status: "ringing",
           mode,
-          offer: offer || "",
+          offer,
           answer: "",
           callerCandidates: "[]",
           calleeCandidates: "[]",
@@ -67,30 +81,54 @@ export default async ({ req, res, log, error }) => {
         ]
       });
 
-      return res.json({ success: true, call }, 201);
+      return res.json({ success: true, call: row }, 201);
     }
 
-    // Для остальных действий нужен ID звонка
+    if (action === "incoming") {
+      const result = await db.listRows({
+        databaseId,
+        tableId,
+        queries: [
+          Query.equal("calleeId", userId),
+          Query.equal("status", "ringing"),
+          Query.orderDesc("createdAt"),
+          Query.limit(1)
+        ]
+      });
+
+      const row = result.rows?.[0];
+
+      if (!row || Date.now() - row.createdAt > 60000) {
+        return res.json({ success: true, call: null });
+      }
+
+      return res.json({ success: true, call: row });
+    }
+
     if (!callId) {
-      return res.json({ error: "callId is required" }, 400);
+      return res.json({ error: "callId required" }, 400);
     }
 
-    const call = await db.getRow({
-      databaseId: DATABASE_ID,
-      tableId: TABLE_ID,
+    const row = await db.getRow({
+      databaseId,
+      tableId,
       rowId: callId
     });
 
-    if (call.callerId !== userId && call.calleeId !== userId) {
+    if (row.callerId !== userId && row.calleeId !== userId) {
       return res.json({ error: "Access denied" }, 403);
+    }
+
+    if (action === "get") {
+      return res.json({ success: true, call: row });
     }
 
     const now = Date.now();
     let data = {};
 
     if (action === "accept") {
-      if (userId !== call.calleeId || call.status !== "ringing") {
-        return res.json({ error: "Cannot accept this call" }, 403);
+      if (userId !== row.calleeId || row.status !== "ringing") {
+        return res.json({ error: "Cannot accept call" }, 403);
       }
 
       data = {
@@ -98,37 +136,58 @@ export default async ({ req, res, log, error }) => {
         answer: body.answer || "",
         updatedAt: now
       };
+
     } else if (action === "reject") {
-      if (userId !== call.calleeId || call.status !== "ringing") {
-        return res.json({ error: "Cannot reject this call" }, 403);
+      if (userId !== row.calleeId || row.status !== "ringing") {
+        return res.json({ error: "Cannot reject call" }, 403);
       }
 
       data = { status: "rejected", updatedAt: now };
-    } else if (action === "end") {
-      if (["ended", "rejected"].includes(call.status)) {
-        return res.json({ error: "Call already finished" }, 409);
-      }
 
-      data = { status: "ended", updatedAt: now };
+    } else if (action === "end" || action === "missed") {
+      data = {
+        status: action === "end" ? "ended" : "missed",
+        updatedAt: now
+      };
+
     } else if (action === "set-offer") {
-      if (userId !== call.callerId || call.status !== "ringing") {
-        return res.json({ error: "Cannot set offer" }, 403);
+      if (userId !== row.callerId) {
+        return res.json({ error: "Access denied" }, 403);
       }
 
       data = { offer: body.offer || "", updatedAt: now };
+
     } else if (action === "set-answer") {
-      if (userId !== call.calleeId || call.status !== "ringing") {
-        return res.json({ error: "Cannot set answer" }, 403);
+      if (userId !== row.calleeId) {
+        return res.json({ error: "Access denied" }, 403);
       }
 
-      data = { answer: body.answer || "", updatedAt: now };
+      data = {
+        answer: body.answer || "",
+        status: "accepted",
+        updatedAt: now
+      };
+
+    } else if (action === "add-candidate") {
+      const field = userId === row.callerId
+        ? "callerCandidates"
+        : "calleeCandidates";
+
+      const candidates = JSON.parse(row[field] || "[]");
+      candidates.push(body.candidate);
+
+      data = {
+        [field]: JSON.stringify(candidates),
+        updatedAt: now
+      };
+
     } else {
       return res.json({ error: "Unknown action" }, 400);
     }
 
     const updated = await db.updateRow({
-      databaseId: DATABASE_ID,
-      tableId: TABLE_ID,
+      databaseId,
+      tableId,
       rowId: callId,
       data
     });
@@ -136,7 +195,7 @@ export default async ({ req, res, log, error }) => {
     return res.json({ success: true, call: updated });
 
   } catch (err) {
-    error(err.message);
+    error(err);
     return res.json({
       error: "Call operation failed",
       details: err.message

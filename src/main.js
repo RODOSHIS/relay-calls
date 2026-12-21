@@ -8,10 +8,11 @@ import {
   Permission,
   Role
 } from "node-appwrite";
+
 export default async ({ req, res, error, log }) => {
   try {
     const jwt = req.headers["x-appwrite-user-jwt"];
-   const apiKey = req.headers["x-appwrite-key"];
+    const apiKey = req.headers["x-appwrite-key"];
 
     if (!jwt || !apiKey) {
       return res.json({ error: "Authentication required" }, 401);
@@ -19,33 +20,60 @@ export default async ({ req, res, error, log }) => {
 
     const endpoint = process.env.APPWRITE_FUNCTION_API_ENDPOINT;
     const project = process.env.APPWRITE_FUNCTION_PROJECT_ID;
-    log("APPWRITE endpoint: " + endpoint);
-log("Project ID exists: " + Boolean(project));
 
-    // Проверяем личность пользователя через его JWT
+    log("APPWRITE endpoint: " + endpoint);
+    log("Project ID exists: " + Boolean(project));
+
+    if (!endpoint || !project) {
+      throw new Error("Appwrite endpoint or project ID is missing");
+    }
+
+    // Проверяем пользователя
     const userClient = new Client()
       .setEndpoint(endpoint)
       .setProject(project)
       .setJWT(jwt);
 
     const account = new Account(userClient);
+
     log("Проверка подключения: начинаю account.get");
-const user = await account.get();
-log("Проверка подключения: account.get выполнен");
+
+    let user;
+
+    try {
+      user = await account.get();
+      log("Проверка подключения: account.get выполнен");
+    } catch (e) {
+      log("AUTH ERROR: " + JSON.stringify({
+        message: e.message,
+        cause: e.cause?.message,
+        code: e.cause?.code,
+        name: e.cause?.name
+      }));
+      throw e;
+    }
+
     const userId = user.$id;
 
-    // Серверный доступ к таблице через временный ключ функции
+    // Серверное подключение
     const serverClient = new Client()
       .setEndpoint(endpoint)
       .setProject(project)
       .setKey(apiKey);
 
     const db = new TablesDB(serverClient);
+
     const databaseId = process.env.RELAY_DATABASE_ID;
     const tableId = process.env.RELAY_CALLS_TABLE_ID;
+
+    if (!databaseId || !tableId) {
+      throw new Error("Database ID or Calls Table ID is missing");
+    }
+
     const body = req.bodyJson || {};
     const { action, callId } = body;
 
+    // Создание звонка
     if (action === "create") {
       const { calleeId, mode, offer = "" } = body;
 
@@ -86,6 +114,7 @@ log("Проверка подключения: account.get выполнен");
       return res.json({ success: true, call: row }, 201);
     }
 
+    // Входящие звонки
     if (action === "incoming") {
       const result = await db.listRows({
         databaseId,
@@ -111,6 +140,7 @@ log("Проверка подключения: account.get выполнен");
       return res.json({ error: "callId required" }, 400);
     }
 
+    // Получение звонка
     const row = await db.getRow({
       databaseId,
       tableId,
@@ -144,7 +174,10 @@ log("Проверка подключения: account.get выполнен");
         return res.json({ error: "Cannot reject call" }, 403);
       }
 
-      data = { status: "rejected", updatedAt: now };
+      data = {
+        status: "rejected",
+        updatedAt: now
+      };
 
     } else if (action === "end" || action === "missed") {
       data = {
@@ -157,7 +190,10 @@ log("Проверка подключения: account.get выполнен");
         return res.json({ error: "Access denied" }, 403);
       }
 
-      data = { offer: body.offer || "", updatedAt: now };
+      data = {
+        offer: body.offer || "",
+        updatedAt: now
+      };
 
     } else if (action === "set-answer") {
       if (userId !== row.calleeId) {
@@ -176,6 +212,7 @@ log("Проверка подключения: account.get выполнен");
         : "calleeCandidates";
 
       const candidates = JSON.parse(row[field] || "[]");
+
       candidates.push(body.candidate);
 
       data = {
@@ -198,6 +235,14 @@ log("Проверка подключения: account.get выполнен");
 
   } catch (err) {
     error(err);
+
+    log("FUNCTION ERROR: " + JSON.stringify({
+      message: err.message,
+      cause: err.cause?.message,
+      code: err.cause?.code,
+      name: err.cause?.name
+    }));
+
     return res.json({
       error: "Call operation failed",
       details: err.message

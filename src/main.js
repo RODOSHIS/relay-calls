@@ -27,7 +27,9 @@ export default async ({ req, res, error, log }) => {
       .setJWT(jwt);
 
     const account = new Account(userClient);
-    const user = await account.get();
+    log("Проверка подключения: начинаю account.get");
+const user = await account.get();
+log("Проверка подключения: account.get выполнен");
     const userId = user.$id;
 
     // Серверный доступ к таблице через временный ключ функции

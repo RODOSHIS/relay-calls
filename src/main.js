@@ -1,4 +1,3 @@
-
 import {
   Client,
   Account,
@@ -9,83 +8,77 @@ import {
   Role
 } from "node-appwrite";
 
+const MAX_SIGNAL_LENGTH = 200000;
+const MAX_CANDIDATES = 256;
+const TERMINAL_STATUSES = new Set(["ended", "rejected", "missed"]);
+
 export default async ({ req, res, error, log }) => {
   try {
     const jwt = req.headers["x-appwrite-user-jwt"];
-    const apiKey = req.headers["x-appwrite-key"];
+    const apiKey = process.env.APPWRITE_FUNCTION_API_KEY;
 
-    if (!jwt || !apiKey) {
-      return res.json({ error: "Authentication required" }, 401);
+    if (!jwt) {
+      return res.json({ success: false, error: "AUTH_REQUIRED", message: "Authentication required" }, 401);
+    }
+    if (!apiKey) {
+      throw new Error("APPWRITE_FUNCTION_API_KEY is missing from function environment variables");
     }
 
     const endpoint = process.env.APPWRITE_FUNCTION_API_ENDPOINT;
     const project = process.env.APPWRITE_FUNCTION_PROJECT_ID;
+    const databaseId = process.env.RELAY_DATABASE_ID;
+    const tableId = process.env.RELAY_CALLS_TABLE_ID;
 
-    log("APPWRITE endpoint: " + endpoint);
-    log("Project ID exists: " + Boolean(project));
-
-    if (!endpoint || !project) {
-      throw new Error("Appwrite endpoint or project ID is missing");
+    if (!endpoint || !project || !databaseId || !tableId) {
+      throw new Error("Missing Appwrite endpoint, project, database ID, or Calls table ID");
     }
 
-    // Проверяем пользователя
+    // Authenticate the caller with their own session JWT.
     const userClient = new Client()
       .setEndpoint(endpoint)
       .setProject(project)
       .setJWT(jwt);
-
     const account = new Account(userClient);
-
-    log("Проверка подключения: начинаю account.get");
-
-    let user;
-
-    try {
-      user = await account.get();
-      log("Проверка подключения: account.get выполнен");
-    } catch (e) {
-      log("AUTH ERROR: " + JSON.stringify({
-        message: e.message,
-        cause: e.cause?.message,
-        code: e.cause?.code,
-        name: e.cause?.name
-      }));
-      throw e;
-    }
-
+    const user = await account.get();
     const userId = user.$id;
 
-    // Серверное подключение
+    // Use the function's private API key only on the server.
     const serverClient = new Client()
       .setEndpoint(endpoint)
       .setProject(project)
       .setKey(apiKey);
-
     const db = new TablesDB(serverClient);
 
-    const databaseId = process.env.RELAY_DATABASE_ID;
-    const tableId = process.env.RELAY_CALLS_TABLE_ID;
-
-    if (!databaseId || !tableId) {
-      throw new Error("Database ID or Calls Table ID is missing");
-    }
-
     const body = req.bodyJson || {};
-    const { action, callId } = body;
+    const action = String(body.action || "");
+    const callId = String(body.callId || "");
+    const now = Date.now();
 
-    // Создание звонка
+    const fail = (message, status = 400, code = "INVALID_REQUEST") =>
+      res.json({ success: false, error: code, message }, status);
+
+    const getParticipantCall = async () => {
+      if (!callId) return { response: fail("callId required") };
+      let row;
+      try {
+        row = await db.getRow({ databaseId, tableId, rowId: callId });
+      } catch (e) {
+        if (e.code === 404) return { response: fail("Call not found", 404, "CALL_NOT_FOUND") };
+        throw e;
+      }
+      if (row.callerId !== userId && row.calleeId !== userId) {
+        return { response: fail("Access denied", 403, "FORBIDDEN") };
+      }
+      return { row };
+    };
+
     if (action === "create") {
-      const { calleeId, mode, offer = "" } = body;
-
-      if (!calleeId || calleeId === userId) {
-        return res.json({ error: "Invalid recipient" }, 400);
+      const calleeId = String(body.calleeId || "");
+      const mode = body.mode;
+      if (!calleeId || calleeId.length > 64 || calleeId === userId) {
+        return fail("Invalid recipient");
       }
-
-      if (!["audio", "video"].includes(mode)) {
-        return res.json({ error: "Invalid mode" }, 400);
-      }
-
-      const now = Date.now();
+      if (mode !== "audio" && mode !== "video") return fail("Invalid mode");
 
       const row = await db.createRow({
         databaseId,
@@ -96,7 +89,7 @@ export default async ({ req, res, error, log }) => {
           calleeId,
           status: "ringing",
           mode,
-          offer,
+          offer: "",
           answer: "",
           callerCandidates: "[]",
           calleeCandidates: "[]",
@@ -110,11 +103,9 @@ export default async ({ req, res, error, log }) => {
           Permission.update(Role.user(calleeId))
         ]
       });
-
       return res.json({ success: true, call: row }, 201);
     }
 
-    // Входящие звонки
     if (action === "incoming") {
       const result = await db.listRows({
         databaseId,
@@ -123,129 +114,94 @@ export default async ({ req, res, error, log }) => {
           Query.equal("calleeId", userId),
           Query.equal("status", "ringing"),
           Query.orderDesc("createdAt"),
-          Query.limit(1)
+          Query.limit(10)
         ]
       });
-
-      const row = result.rows?.[0];
-
-      if (!row || Date.now() - row.createdAt > 60000) {
-        return res.json({ success: true, call: null });
-      }
-
+      const row = (result.rows || []).find((item) => now - Number(item.createdAt || 0) <= 60000) || null;
       return res.json({ success: true, call: row });
     }
 
-    if (!callId) {
-      return res.json({ error: "callId required" }, 400);
+    const found = await getParticipantCall();
+    if (found.response) return found.response;
+    const row = found.row;
+
+    if (action === "get") return res.json({ success: true, call: row });
+
+    if (TERMINAL_STATUSES.has(row.status)) {
+      return fail("Call has already finished", 409, "CALL_FINISHED");
     }
 
-    // Получение звонка
-    const row = await db.getRow({
-      databaseId,
-      tableId,
-      rowId: callId
-    });
-
-    if (row.callerId !== userId && row.calleeId !== userId) {
-      return res.json({ error: "Access denied" }, 403);
-    }
-
-    if (action === "get") {
-      return res.json({ success: true, call: row });
-    }
-
-    const now = Date.now();
-    let data = {};
+    let data;
 
     if (action === "accept") {
       if (userId !== row.calleeId || row.status !== "ringing") {
-        return res.json({ error: "Cannot accept call" }, 403);
+        return fail("Cannot accept call", 403, "FORBIDDEN");
       }
-
-      data = {
-        status: "accepted",
-        answer: body.answer || "",
-        updatedAt: now
-      };
+      const answer = String(body.answer || "");
+      if (!answer || answer.length > MAX_SIGNAL_LENGTH) return fail("Invalid answer");
+      data = { status: "accepted", answer, updatedAt: now };
 
     } else if (action === "reject") {
       if (userId !== row.calleeId || row.status !== "ringing") {
-        return res.json({ error: "Cannot reject call" }, 403);
+        return fail("Cannot reject call", 403, "FORBIDDEN");
       }
+      data = { status: "rejected", updatedAt: now };
 
-      data = {
-        status: "rejected",
-        updatedAt: now
-      };
+    } else if (action === "end") {
+      data = { status: "ended", updatedAt: now };
 
-    } else if (action === "end" || action === "missed") {
-      data = {
-        status: action === "end" ? "ended" : "missed",
-        updatedAt: now
-      };
+    } else if (action === "missed") {
+      if (userId !== row.callerId || row.status !== "ringing") {
+        return fail("Cannot mark this call missed", 403, "FORBIDDEN");
+      }
+      data = { status: "missed", updatedAt: now };
 
     } else if (action === "set-offer") {
-      if (userId !== row.callerId) {
-        return res.json({ error: "Access denied" }, 403);
+      if (userId !== row.callerId || row.status !== "ringing") {
+        return fail("Cannot update offer", 403, "FORBIDDEN");
       }
-
-      data = {
-        offer: body.offer || "",
-        updatedAt: now
-      };
-
-    } else if (action === "set-answer") {
-      if (userId !== row.calleeId) {
-        return res.json({ error: "Access denied" }, 403);
-      }
-
-      data = {
-        answer: body.answer || "",
-        status: "accepted",
-        updatedAt: now
-      };
+      const offer = String(body.offer || "");
+      if (!offer || offer.length > MAX_SIGNAL_LENGTH) return fail("Invalid offer");
+      data = { offer, updatedAt: now };
 
     } else if (action === "add-candidate") {
-      const field = userId === row.callerId
-        ? "callerCandidates"
-        : "calleeCandidates";
-
-      const candidates = JSON.parse(row[field] || "[]");
-
-      candidates.push(body.candidate);
-
-      data = {
-        [field]: JSON.stringify(candidates),
-        updatedAt: now
-      };
+      if (row.status !== "ringing" && row.status !== "accepted") {
+        return fail("Call is not accepting ICE candidates", 409, "CALL_FINISHED");
+      }
+      const candidate = body.candidate;
+      if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) {
+        return fail("Invalid ICE candidate");
+      }
+      const field = userId === row.callerId ? "callerCandidates" : "calleeCandidates";
+      let candidates;
+      try { candidates = JSON.parse(row[field] || "[]"); }
+      catch (_) { candidates = []; }
+      if (!Array.isArray(candidates)) candidates = [];
+      if (candidates.length >= MAX_CANDIDATES) return fail("Too many ICE candidates", 413, "SIGNAL_LIMIT");
+      const candidateJson = JSON.stringify(candidate);
+      if (candidateJson.length > 4096) return fail("ICE candidate is too large", 413, "SIGNAL_LIMIT");
+      candidates.push(candidate);
+      data = { [field]: JSON.stringify(candidates), updatedAt: now };
 
     } else {
-      return res.json({ error: "Unknown action" }, 400);
+      return fail("Unknown action");
     }
 
-    const updated = await db.updateRow({
-      databaseId,
-      tableId,
-      rowId: callId,
-      data
-    });
-
+    const updated = await db.updateRow({ databaseId, tableId, rowId: callId, data });
     return res.json({ success: true, call: updated });
 
   } catch (err) {
     error(err);
-
-    log("FUNCTION ERROR: " + JSON.stringify({
+    log("RELAY CALLS ERROR: " + JSON.stringify({
       message: err.message,
-      cause: err.cause?.message,
-      code: err.cause?.code,
-      name: err.cause?.name
+      code: err.code,
+      type: err.type,
+      name: err.name
     }));
-
     return res.json({
-      error: "Call operation failed",
-      details: err.message
-    }, 500);
+      success: false,
+      error: "CALL_OPERATION_FAILED",
+      message: err.message || "Call operation failed"
+    }, err.code === 401 ? 401 : 500);
   }
 };

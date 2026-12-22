@@ -15,7 +15,9 @@ const TERMINAL_STATUSES = new Set(["ended", "rejected", "missed"]);
 export default async ({ req, res, error, log }) => {
   try {
     const jwt = req.headers["x-appwrite-user-jwt"];
-    const apiKey = process.env.APPWRITE_FUNCTION_API_KEY;
+    // Appwrite injects the per-execution ephemeral API key in the request header at runtime.
+    // APPWRITE_FUNCTION_API_KEY is available during build, not runtime.
+    const apiKey = req.headers["x-appwrite-key"] || process.env.APPWRITE_FUNCTION_API_KEY;
 
     if (!jwt) {
       return res.json({ success: false, error: "AUTH_REQUIRED", message: "Authentication required" }, 401);
